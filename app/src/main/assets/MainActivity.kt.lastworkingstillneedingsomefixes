@@ -1,0 +1,67 @@
+package com.example.myapplication
+
+import android.os.Bundle
+import android.widget.ImageView
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import com.example.myapplication.SimpleServer
+import com.example.myapplication.R
+import java.net.Inet4Address
+import java.net.NetworkInterface
+
+import android.graphics.Bitmap
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+
+
+class MainActivity : AppCompatActivity() {
+    private var server: SimpleServer? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        val ip = getLocalIpAddress()
+        val url = "http://$ip:53398"
+
+        val ipTextView = findViewById<TextView>(R.id.ipTextView)
+        ipTextView.text = "Web Server Running at:\n$url"
+
+        val qrImageView = findViewById<ImageView>(R.id.qrImageView)
+        qrImageView.setImageBitmap(generateQrCode(url))
+
+        server = SimpleServer(this)
+        server?.start()
+    }
+
+
+    override fun onDestroy() {
+        super.onDestroy()
+        server?.stop()
+    }
+
+    private fun getLocalIpAddress(): String {
+        val interfaces = NetworkInterface.getNetworkInterfaces()
+        for (intf in interfaces) {
+            val addrs = intf.inetAddresses
+            for (addr in addrs) {
+                if (!addr.isLoopbackAddress && addr is Inet4Address) {
+                    return addr.hostAddress ?: ""
+                }
+            }
+        }
+        return "127.0.0.1"
+    }
+
+    private fun generateQrCode(text: String): Bitmap {
+        val size = 512 // size of the QR code image
+        val bits = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size)
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
+        for (x in 0 until size) {
+            for (y in 0 until size) {
+                bmp.setPixel(x, y, if (bits.get(x, y)) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+            }
+        }
+        return bmp
+    }
+}

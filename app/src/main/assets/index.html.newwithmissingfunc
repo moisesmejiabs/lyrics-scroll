@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Line Number Scroll</title>
+    <style>
+        body { font-family: sans-serif; }
+        #lyrics-container {
+          height: 80vh;
+          overflow-y: auto;
+          position: relative;
+          border: 1px solid #ccc;
+        }
+        #indicator {
+          position: absolute;
+          width: 100%;
+          height: 2px;
+          background: red;
+          top: 0;
+          z-index: 1;
+        }
+        #lyrics {
+          white-space: pre-wrap;
+          padding: 20px;
+          line-height: 24px;
+        }
+        #controls {
+          padding: 10px;
+          background: #eee;
+          display: flex;
+          flex-wrap: wrap;
+          gap: 10px;
+          align-items: center;
+          justify-content: center;
+        }
+    </style>
+</head>
+<body>
+<h2>Lyric Scroller</h2>
+<div id="controls">
+    <button id="startBtn">Start</button>
+    <button id="pauseBtn">Pause</button>
+    <button id="resetStateBtn">Reset Sync</button>
+    <div class="controller-only">
+        <label>BPM: <input id="bpmInput" value="101"></label>
+        <label>Lines per Beat: <input id="linesPerBeat" value="0.2"></label>
+        <label>Lyrics File: <input type="file" id="fileInput"></label>
+    </div>
+</div>
+<div id="lyrics-container">
+    <div id="indicator"></div>
+    <div id="lyrics"></div>
+</div>
+
+<script>
+    const bpmInput = document.getElementById("bpmInput");
+    const linesPerBeatInput = document.getElementById("linesPerBeat");
+    const lyricsContainer = document.getElementById("lyrics-container");
+    const lyricsDiv = document.getElementById("lyrics");
+    const indicator = document.getElementById("indicator");
+    const fileInput = document.getElementById("fileInput");
+
+    const startBtn = document.getElementById("startBtn");
+    const pauseBtn = document.getElementById("pauseBtn");
+    const resetStateBtn = document.getElementById("resetStateBtn");
+
+    let currentLineIndex = 0;
+    let lastTimestamp = null;
+    let stopScroll = true;
+    let isController = true; // default true for testing
+
+    fileInput.addEventListener("change", (e) => {
+      const file = e.target.files[0];
+      if (file) {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          lyricsDiv.textContent = e.target.result;
+        };
+        reader.readAsText(file);
+      }
+    });
+
+    startBtn.onclick = () => {
+      stopScroll = false;
+      lastTimestamp = null;
+      requestAnimationFrame(animate);
+    };
+
+    pauseBtn.onclick = () => {
+      stopScroll = true;
+    };
+
+    resetStateBtn.onclick = () => {
+      currentLineIndex = 0;
+      lyricsContainer.scrollTop = 0;
+      indicator.style.top = `0px`;
+      console.log("[RESET] lineIndex=0");
+    };
+
+    function animate(timestamp) {
+      if (!lastTimestamp) lastTimestamp = timestamp;
+      const bpm = parseFloat(bpmInput.value);
+      const linesPerBeat = parseFloat(linesPerBeatInput.value);
+      const msPerBeat = (60 / bpm) * 1000;
+      const elapsed = timestamp - lastTimestamp;
+      const linesToAdvance = (elapsed / msPerBeat) * linesPerBeat;
+      const lineHeight = parseFloat(getComputedStyle(lyricsDiv).lineHeight);
+
+      currentLineIndex += linesToAdvance;
+
+      const scrollTop = currentLineIndex * lineHeight;
+      lyricsContainer.scrollTop = scrollTop;
+      indicator.style.top = `${scrollTop}px`;
+
+      console.log(`[SCROLL] lineIndex=${currentLineIndex.toFixed(3)}, scrollTop=${scrollTop.toFixed(2)}, lineHeight=${lineHeight}`);
+
+      if (isController) syncToServer();
+      lastTimestamp = timestamp;
+      if (!stopScroll) requestAnimationFrame(animate);
+    }
+
+    function syncToServer() {
+      fetch("/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lineIndex: currentLineIndex })
+      }).catch(err => console.warn("[syncToServer]", err));
+    }
+
+    function syncFromServer() {
+      if (isController) return;
+      fetch("/sync")
+        .then(res => res.json())
+        .then(data => {
+          const lineHeight = parseFloat(getComputedStyle(lyricsDiv).lineHeight);
+          currentLineIndex = data.lineIndex || 0;
+          const scrollTop = currentLineIndex * lineHeight;
+          lyricsContainer.scrollTop = scrollTop;
+          indicator.style.top = `${scrollTop}px`;
+          console.log(`[SYNC] Fetched lineIndex=${currentLineIndex.toFixed(2)}`);
+        })
+        .catch(err => console.warn("[syncFromServer]", err));
+    }
+
+    setInterval(syncFromServer, 200);
+</script>
+</body>
+</html>

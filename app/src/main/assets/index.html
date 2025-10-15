@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Lyric Scroll</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+        body {
+          font-family: sans-serif;
+          margin: 0;
+          background: #f9f9f9;
+        }
+        #controls {
+          padding: 10px;
+          background: #eee;
+          display: flex;
+          flex-wrap: wrap;
+          gap: 10px;
+          align-items: center;
+          justify-content: center;
+        }
+        #lyrics-container {
+          height: 90vh;
+          overflow-y: auto;
+          position: relative;
+          padding: 20px;
+          background: white;
+          border-top: 1px solid #ccc;
+        }
+        #lyrics {
+          white-space: pre-wrap;
+          font-size: 20px;
+          line-height: 24px;   /* <<< FIXED SO lineIndex * 24px IS CONSISTENT */
+          width: 100%;
+        }
+        #lyrics::after {
+          content: "";
+          display: block;
+          height: 50vh;
+        }
+        #indicator {
+          position: absolute;
+          left: 0;
+          width: 100%;
+          height: 24px; /* match one line height for clarity */
+          background-color: rgba(255, 0, 0, 0.3);
+          pointer-events: none;
+          z-index: 10;
+          top: 0;
+        }
+        input, select, button {
+          font-size: 16px;
+          padding: 4px 8px;
+        }
+        .controller-only {
+          display: none;
+        }
+    </style>
+</head>
+<body>
+
+<div id="controls">
+    <button id="startBtn">Start</button>
+    <button id="pauseBtn">Pause</button>
+    <button id="resetStateBtn">Reset Sync</button>
+    <div class="controller-only">
+        BPM: <input type="number" id="bpmInput" value="120" min="30" max="300" style="width: 60px;">
+        Beats/Scroll: <input type="number" id="beatsInput" value="8" min="1" max="32" style="width: 60px;">
+        PX/Scroll: <input type="number" id="pxInput" value="40" min="1" max="200" style="width: 60px;">
+        <input type="file" id="fileInput" accept=".txt">
+        <select id="savedFiles"></select>
+    </div>
+    <button id="controllerBtn">Become Controller</button>
+</div>
+
+<div id="lyrics-container">
+    <div id="indicator"></div>
+    <div id="lyrics">Load a .txt file to begin...</div>
+</div>
+
+<script>
+    const lyricsDiv = document.getElementById('lyrics');
+    const lyricsContainer = document.getElementById('lyrics-container');
+    const bpmInput = document.getElementById('bpmInput');
+    const beatsInput = document.getElementById('beatsInput');
+    const pxInput = document.getElementById('pxInput');
+    const fileInput = document.getElementById('fileInput');
+    const startBtn = document.getElementById('startBtn');
+    const pauseBtn = document.getElementById('pauseBtn');
+    const savedFiles = document.getElementById('savedFiles');
+    const indicator = document.getElementById("indicator");
+    const controllerBtn = document.getElementById("controllerBtn");
+    const controllerOnlyElements = document.querySelectorAll('.controller-only');
+    const controllerPassword = "admin123";
+
+    const FIXED_LINE_HEIGHT = 24; // must match CSS
+
+    let isController = false;
+    let redBarAnimFrame = null;
+    let lastTimestamp = null;
+    let currentFileName = '';
+    let lyricsJson = JSON.parse(localStorage.getItem('lyricsSettings') || '{}');
+    let currentLineIndex = 0;
+    let stopScroll = false;
+    let currentIndicatorIndex = 0;
+
+    const STATE = {
+      INDICATOR_DROPPING: 0,
+      SCROLLING: 1
+    };
+    let scrollState = STATE.INDICATOR_DROPPING;
+
+    // ---------------- Controller -> Server ----------------
+    function syncToServer(initSync = false) {
+      const payload = {
+        lineIndex: currentLineIndex,
+        indicatorIndex: currentIndicatorIndex,
+        bpm: parseInt(bpmInput.value),
+        beatsPerScroll: parseInt(beatsInput.value),
+        pxPerScroll: parseInt(pxInput.value)
+      };
+      if (initSync) {
+        payload.lyrics = lyricsDiv.textContent; // full text only once
+      }
+
+      fetch('/sync', {
+        method: 'POST',
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+    }
+
+    // ---------------- Viewer <- Server ----------------
+    function syncFromServer() {
+      if (isController) return;
+
+      fetch('/sync')
+        .then(res => res.json())
+        .then(data => {
+          if (data.lyrics && data.lyrics.trim() !== "") {
+            lyricsDiv.textContent = data.lyrics;
+          }
+
+          bpmInput.value = data.bpm || 120;
+          beatsInput.value = data.beatsPerScroll || 8;
+          pxInput.value = data.pxPerScroll || 40;
+
+          const rawLineIndex = data.lineIndex || 0;
+          lyricsContainer.scrollTop = rawLineIndex * FIXED_LINE_HEIGHT;
+          currentLineIndex = rawLineIndex;
+
+          currentIndicatorIndex = data.indicatorIndex || 0;
+
+          const stateStr = scrollState === STATE.INDICATOR_DROPPING ? 'INDICATOR_DROPPING' : 'SCROLLING';
+          console.log(`[SYNC] Controller lineIndex: ${rawLineIndex}, Viewer scrollTop: ${(rawLineIndex * FIXED_LINE_HEIGHT).toFixed(2)}px, indicatorIndex: ${currentIndicatorIndex}`);
+          console.log(`[SYNC] Current scrollState: ${stateStr}`);
+
+          adjustIndicator();
+        })
+        .catch(e => console.warn("[syncFromServer] Fetch error:", e.message));
+    }
+
+    function animateRedBar(timestamp) {
+      const bpm = parseFloat(bpmInput.value || 120);
+      const beatsPerScroll = parseFloat(beatsInput.value || 8);
+      const pxPerScroll = parseFloat(pxInput.value || 40);
+      const msPerStep = ((60 / bpm) * 1000) * beatsPerScroll;
+
+      const centerThresholdLines = 10;
+      const centerThresholdPx = centerThresholdLines * FIXED_LINE_HEIGHT;
+      const maxScroll = lyricsContainer.scrollHeight - lyricsContainer.clientHeight;
+
+      if (!lastTimestamp) lastTimestamp = timestamp;
+      const elapsed = timestamp - lastTimestamp;
+
+      if (elapsed < msPerStep) {
+        requestAnimationFrame(animateRedBar);
+        return;
+      }
+
+      const distance = pxPerScroll;
+      lastTimestamp = timestamp;
+
+      const indicatorTop = parseFloat(indicator.style.top) || 0;
+
+      if (indicatorTop < centerThresholdPx - 1) {
+        // Phase 1: red bar drops
+        const newTop = indicatorTop + distance;
+        indicator.style.top = `${newTop}px`;
+        currentIndicatorIndex = newTop / FIXED_LINE_HEIGHT;
+        console.log(`[DROP] Red bar: ${indicatorTop.toFixed(1)} → ${newTop.toFixed(1)} px`);
+      } else {
+        // Phase 2: scroll lyrics + indicator stays centered relative
+        const prevScroll = lyricsContainer.scrollTop;
+        const newScroll = Math.min(prevScroll + distance, maxScroll);
+        lyricsContainer.scrollTop = newScroll;
+        currentLineIndex = newScroll / FIXED_LINE_HEIGHT;
+
+        const newIndicatorTop = newScroll + centerThresholdPx;
+        indicator.style.top = `${newIndicatorTop}px`;
+        currentIndicatorIndex = newIndicatorTop / FIXED_LINE_HEIGHT;
+
+        console.log(`[SCROLL] Lyrics: ${prevScroll.toFixed(1)} → ${newScroll.toFixed(1)} px`);
+        console.log(`[SCROLL] Red bar top: ${newIndicatorTop.toFixed(1)} px`);
+      }
+
+      if (isController) syncToServer(false);
+      if (!stopScroll) redBarAnimFrame = requestAnimationFrame(animateRedBar);
+    }
+
+    function startScroll() {
+      stopScroll = false;
+      scrollState = STATE.INDICATOR_DROPPING;
+      cancelAnimationFrame(redBarAnimFrame);
+      lastTimestamp = null;
+      redBarAnimFrame = requestAnimationFrame(animateRedBar);
+    }
+
+    function pauseScroll() {
+      stopScroll = true;
+      cancelAnimationFrame(redBarAnimFrame);
+    }
+
+    document.getElementById('resetStateBtn').addEventListener('click', () => {
+      fetch('/reset')
+        .then(res => res.text())
+        .then(msg => {
+          console.log("[RESET] " + msg);
+
+          if (isController) {
+            currentIndicatorIndex = 0;
+            currentLineIndex = 0;
+            indicator.style.top = '0px';
+            lyricsContainer.scrollTop = 0;
+            scrollState = STATE.INDICATOR_DROPPING;
+            lastTimestamp = null;
+            stopScroll = false;
+            cancelAnimationFrame(redBarAnimFrame);
+            redBarAnimFrame = requestAnimationFrame(animateRedBar);
+            syncToServer(true); // resend full lyrics
+          }
+        })
+        .catch(err => console.warn("[RESET] Failed:", err));
+    });
+
+    fileInput.addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      console.log("[UPLOAD] Selected file:", file.name, "size:", file.size);
+
+      try {
+        // ✅ Read raw bytes
+        const buffer = await file.arrayBuffer();
+        // ✅ Decode explicitly as UTF-8 to preserve accents
+        const decoder = new TextDecoder("utf-8", { fatal: false });
+        const text = decoder.decode(buffer);
+
+        lyricsDiv.textContent = text;
+        lyricsContainer.scrollTop = 0;
+        currentFileName = file.name;
+        lyricsJson[file.name] = {
+          bpm: parseInt(bpmInput.value),
+          beatsPerScroll: parseInt(beatsInput.value),
+          pxPerScroll: parseInt(pxInput.value)
+        };
+        localStorage.setItem('lyricsSettings', JSON.stringify(lyricsJson));
+        updateSavedFilesDropdown();
+
+        console.log("[UPLOAD] ✅ UTF-8 decoded sample:", text.slice(0, 120));
+
+        if (isController) syncToServer(true); // full push
+      } catch (err) {
+        console.error("[UPLOAD] ❌ Failed to read file:", err);
+      }
+    });
+
+    function updateSavedFilesDropdown() {
+      savedFiles.innerHTML = '';
+      for (let name in lyricsJson) {
+        let option = document.createElement('option');
+        option.value = name;
+        option.textContent = `${name} (BPM: ${lyricsJson[name].bpm})`;
+        savedFiles.appendChild(option);
+      }
+    }
+
+    savedFiles.addEventListener('change', () => {
+      const name = savedFiles.value;
+      if (!lyricsJson[name]) return;
+      bpmInput.value = lyricsJson[name].bpm || 120;
+      beatsInput.value = lyricsJson[name].beatsPerScroll || 8;
+      pxInput.value = lyricsJson[name].pxPerScroll || 40;
+      lyricsDiv.textContent = `Please re-select "${name}" from your computer.`;
+      lyricsContainer.scrollTop = 0;
+    });
+
+    bpmInput.onchange = beatsInput.onchange = pxInput.onchange = () => {
+      if (currentFileName && isController) {
+        lyricsJson[currentFileName] = {
+          bpm: parseInt(bpmInput.value),
+          beatsPerScroll: parseInt(beatsInput.value),
+          pxPerScroll: parseInt(pxInput.value)
+        };
+        localStorage.setItem('lyricsSettings', JSON.stringify(lyricsJson));
+        updateSavedFilesDropdown();
+        syncToServer(false);
+      }
+    };
+
+    controllerBtn.addEventListener('click', () => {
+      const input = prompt("Enter controller password:");
+      if (input === controllerPassword) {
+        isController = true;
+        controllerOnlyElements.forEach(el => el.style.display = 'inline');
+        controllerBtn.style.display = 'none';
+
+        currentIndicatorIndex = 0;
+        indicator.style.top = '0px';
+        scrollState = STATE.INDICATOR_DROPPING;
+
+        syncToServer(true); // send full lyrics once
+        startScroll();
+      } else {
+        alert("Incorrect password");
+      }
+    });
+
+    startBtn.onclick = () => {
+      if (isController) {
+        syncToServer(true); // make sure full state is out
+      } else {
+        scrollState = STATE.SCROLLING;
+      }
+      startScroll();
+    };
+
+    function adjustIndicator() {
+      const targetTop = currentIndicatorIndex * FIXED_LINE_HEIGHT;
+      indicator.style.top = `${targetTop}px`;
+    }
+
+    // Initial forced full sync for viewers
+    function initialSyncWithRetry(retries = 10, delay = 1000) {
+      if (isController) return;
+      fetch('/sync?init=1')
+        .then(res => res.json())
+        .then(data => {
+          if (!data.lyrics || data.lyrics.trim().length < 10) {
+            if (retries > 0) setTimeout(() => initialSyncWithRetry(retries - 1, delay), delay);
+            return;
+          }
+          bpmInput.value = data.bpm;
+          beatsInput.value = data.beatsPerScroll;
+          pxInput.value = data.pxPerScroll;
+          lyricsDiv.textContent = data.lyrics;
+          currentLineIndex = data.lineIndex || 0;
+          currentIndicatorIndex = data.indicatorIndex || 0;
+
+          lyricsContainer.scrollTop = currentLineIndex * FIXED_LINE_HEIGHT;
+          indicator.style.top = `0px`;
+          scrollState = STATE.INDICATOR_DROPPING;
+        })
+        .catch(err => {
+          if (retries > 0) setTimeout(() => initialSyncWithRetry(retries - 1, delay), delay);
+        });
+    }
+
+    window.onload = () => {
+      initialSyncWithRetry();
+    };
+
+    pauseBtn.onclick = pauseScroll;
+    setInterval(syncFromServer, 200);
+    updateSavedFilesDropdown();
+</script>
+
+</body>
+</html>
