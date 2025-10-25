@@ -5,79 +5,88 @@
     <title>Lyric Scroll</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
-        body {
-          font-family: sans-serif;
+        html, body {
           margin: 0;
-          background: #f9f9f9;
+          padding: 0;
+          height: 100%;
+          background: #000;
+          color: #fff;
+          font-family: Arial, sans-serif;
         }
+
+        /* --- Control bar --- */
         #controls {
+          position: fixed;
+          top: 0;
+          left: 0;
+          right: 0;
+          background: #111;
           padding: 10px;
-          background: #eee;
-          display: flex;
-          flex-wrap: wrap;
-          gap: 10px;
-          align-items: center;
-          justify-content: center;
+          z-index: 200;              /* highest layer */
         }
+
+        /* --- Lyrics scrollable area --- */
         #lyrics-container {
-          height: 90vh;
-          overflow-y: auto;
           position: relative;
-          padding: 20px;
-          background: white;
-          border-top: 1px solid #ccc;
+          margin-top: 60px;           /* offset for controls */
+          height: calc(100vh - 60px); /* fill rest of screen */
+          overflow-y: auto;
+          text-align: center;
+          z-index: 50;                 /* behind red bar */
         }
-        #lyrics {
-          white-space: pre-wrap;
-          font-size: 20px;
-          line-height: 24px;   /* <<< FIXED SO lineIndex * 24px IS CONSISTENT */
-          width: 100%;
-        }
-        #lyrics::after {
-          content: "";
-          display: block;
-          height: 50vh;
-        }
+
+        /* --- Red line indicator --- */
         #indicator {
-          position: absolute;
+          position: fixed;         /* 🔑 now relative to #lyrics-container */
+          top: 50%;                   /* halfway down that container */
           left: 0;
           width: 100%;
-          height: 24px; /* match one line height for clarity */
-          background-color: rgba(255, 0, 0, 0.3);
+          height: 4px;
+          background: red;
           pointer-events: none;
-          z-index: 10;
-          top: 0;
+          z-index: 150;
+          opacity: 1;
         }
-        input, select, button {
-          font-size: 16px;
-          padding: 4px 8px;
-        }
-        .controller-only {
-          display: none;
+
+        /* --- Lyrics text --- */
+        #lyrics {
+          padding-top: 50vh;          /* starts halfway down screen */
+          white-space: pre-wrap;
+          line-height: 1.6;
+          font-size: 1.2rem;
+          text-align: center;
         }
     </style>
 </head>
 <body>
-
 <div id="controls">
+    <span id="controllerStatus" style="margin-left:10px;color:#0f0;font-weight:bold;">
+      Viewer
+    </span>
     <button id="startBtn">Start</button>
     <button id="pauseBtn">Pause</button>
     <button id="resetStateBtn">Reset Sync</button>
+
     <div class="controller-only">
         BPM: <input type="number" id="bpmInput" value="120" min="30" max="300" style="width: 60px;">
-        Beats/Scroll: <input type="number" id="beatsInput" value="8" min="1" max="32" style="width: 60px;">
-        PX/Scroll: <input type="number" id="pxInput" value="40" min="1" max="200" style="width: 60px;">
+        Beats/Scroll:
+        <input type="number" id="beatsInput" value="8" min="1" max="32" style="width: 60px;">
+        PX/Scroll:
+        <input type="number" id="pxInput" value="40" min="1" max="200" style="width: 60px;">
         <input type="file" id="fileInput" accept=".txt">
         <select id="savedFiles"></select>
     </div>
+
     <button id="controllerBtn">Become Controller</button>
 </div>
 
-<div id="lyrics-container">
+    <!-- 🟥 Red line (fixed layer on top of lyrics, below controls) -->
     <div id="indicator"></div>
-    <div id="lyrics">Load a .txt file to begin...</div>
-</div>
 
+    <!-- 🎵 Lyrics area -->
+    <div id="lyrics-container">
+        <div id="lyrics">Load a .txt file to begin...</div>
+    </div>
 <script>
     const lyricsDiv = document.getElementById('lyrics');
     const lyricsContainer = document.getElementById('lyrics-container');
@@ -88,10 +97,10 @@
     const startBtn = document.getElementById('startBtn');
     const pauseBtn = document.getElementById('pauseBtn');
     const savedFiles = document.getElementById('savedFiles');
-    const indicator = document.getElementById("indicator");
-    const controllerBtn = document.getElementById("controllerBtn");
+    const indicator = document.getElementById('indicator');
+    const controllerBtn = document.getElementById('controllerBtn');
     const controllerOnlyElements = document.querySelectorAll('.controller-only');
-    const controllerPassword = "admin123";
+    const controllerPassword = 'admin123';
 
     const FIXED_LINE_HEIGHT = 24; // must match CSS
 
@@ -110,155 +119,551 @@
     };
     let scrollState = STATE.INDICATOR_DROPPING;
 
-    // ---------------- Controller -> Server ----------------
-    function syncToServer(initSync = false) {
-      const payload = {
-        lineIndex: currentLineIndex,
-        indicatorIndex: currentIndicatorIndex,
-        bpm: parseInt(bpmInput.value),
-        beatsPerScroll: parseInt(beatsInput.value),
-        pxPerScroll: parseInt(pxInput.value)
-      };
-      if (initSync) {
-        payload.lyrics = lyricsDiv.textContent; // full text only once
-      }
+    // 🔍 Track controller state between syncs
+    let previousControllerLineIndex = -1;
+    let lastScrollState = -1;
 
-      fetch('/sync', {
-        method: 'POST',
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
+    // 🔄 Viewer-side tracking for debounce
+    let lastAppliedLineIndex = -1;
+    let lastAppliedScrollState = -1;
+
+    let viewerTargetScroll = 0;
+    let viewerSmoothFrame = null;
+
+    let pauseViewerAnimation = false; // 💤 existing flag
+    let waitForFirstSync = false;     // ⏳ NEW: block motion until controller sends first update
+
+    // === Timestamped BPM sync ===
+    async function sendBpmSync(bpm, startLineIndex) {
+      const payload = {
+          lyrics: lyricsDiv.textContent,
+          bpm: bpmInput.value,
+          beatsPerScroll: beatsInput.value,
+          pxPerScroll: pxInput.value,
+          lineIndex: currentLineIndex,
+          indicatorIndex: currentIndicatorIndex,
+          scrollState: scrollState, // 🆕 send phase (0=dropping, 1=scrolling)
+          //indicatorTop: parseFloat(indicator.style.top) || 0, // 🆕 send red line position
+          bpmSync: JSON.stringify({ bpm, serverTime: Date.now(), startLineIndex: currentLineIndex }),
+      };
+      console.log('[sync] Sending BPM sync', payload);
+      try {
+        await fetch('/sync_bpm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      } catch (e) {
+        console.warn('[sync] BPM sync failed', e);
+      }
     }
+
+// ---------------- Controller -> Server ----------------
+async function syncToServer(initSync = false) {
+  if (!isController) {
+    console.warn(`[SYNC->SERVER BLOCKED] Viewer tried to send sync! lineIndex=${currentLineIndex.toFixed(2)}`);
+    return;
+  }
+
+  // 🧭 Debug: when and from where sync is called
+  console.log(
+    `%c[SYNC->SERVER CALL]%c time=${performance.now().toFixed(0)} | init=${initSync} | stopScroll=${stopScroll} | scrollState=${scrollState} | lastTimestamp=${lastTimestamp} | lineIndex=${currentLineIndex.toFixed(
+      2
+    )} | preciseScroll=${preciseScroll.toFixed(2)}`,
+    "color: #00bfff; font-weight:bold;",
+    "color:inherit;"
+  );
+
+  console.log(
+    `[SYNC->SERVER ROLE] isController=${isController}, scrollTop=${lyricsContainer.scrollTop.toFixed(
+      2
+    )}, redBarAnimFrame=${redBarAnimFrame}`
+  );
+
+    // 🩵 Payload for controller sync
+    // Send full lyrics only on the first (init) sync to repopulate viewer state
+    const payload = {
+      lyrics: initSync ? lyricsDiv.textContent : undefined, // ✅ full lyrics only once
+      lineIndex: currentLineIndex,
+      indicatorIndex: currentIndicatorIndex,
+      bpm: parseInt(bpmInput.value),
+      beatsPerScroll: parseInt(beatsInput.value),
+      pxPerScroll: parseInt(pxInput.value),
+      scrollState: scrollState, // 🆕 include controller scroll state
+      //indicatorTop: parseFloat(indicator.style.top) || 0
+    };
+
+  // 🧩 Extra debug to confirm payload values
+  console.log(
+    `%c[SYNC->SERVER DEBUG]%c scrollState=${scrollState}, indicatorTop=${payload.indicatorTop}, bpm=${payload.bpm}, beats=${payload.beatsPerScroll}, px=${payload.pxPerScroll}`,
+    "color: #ff9900; font-weight:bold;",
+    "color:inherit;"
+  );
+
+  try {
+    const res = await fetch("/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok) {
+      console.warn(`[SYNC->SERVER] ❌ Failed to send sync: HTTP ${res.status}`);
+    } else {
+      const text = await res.text();
+      console.log(`[SYNC->SERVER] ✅ Server ACK: ${text}`);
+    }
+  } catch (e) {
+    console.warn(`[SYNC->SERVER] ⚠️ Network error: ${e.message}`);
+  }
+}
 
     // ---------------- Viewer <- Server ----------------
-    function syncFromServer() {
+    async function syncFromServer() {
       if (isController) return;
 
-      fetch('/sync')
-        .then(res => res.json())
-        .then(data => {
-          if (data.lyrics && data.lyrics.trim() !== "") {
-            lyricsDiv.textContent = data.lyrics;
+      try {
+        const res = await fetch("/sync");
+        const data = await res.json();
+
+        console.log("[VIEWER SYNC RAW]", JSON.stringify(data, null, 2));
+
+        const controllerLine = data.lineIndex ?? -1;
+        const controllerState = parseInt(data.scrollState ?? -1);
+        const controllerIndicatorTop = parseFloat(data.indicatorTop ?? -1);
+
+        // 🧭 Additional debug log (clean, parsed value)
+        console.log(`[SYNC DEBUG] controllerLineIndex=${controllerLine}`);
+
+        console.groupCollapsed(`[SYNC<-SERVER] 📥 Received sync`);
+        console.log(`[SYNC ANALYZE] controllerLine=${controllerLine}, prevControllerLine=${previousControllerLineIndex}`);
+        console.log(`[SYNC ANALYZE] scrollState=${controllerState}, lastScrollState=${lastScrollState}`);
+        console.log(`[SYNC ANALYZE] indicatorTop=${controllerIndicatorTop}`);
+        console.log(`[SYNC ANALYZE] viewerScrollTop=${lyricsContainer.scrollTop.toFixed(2)}, currentLineIndex=${currentLineIndex.toFixed(2)}`);
+        console.groupEnd();
+
+        // 🧱 Skip redundant syncs
+        if (
+          controllerLine === previousControllerLineIndex &&
+          controllerState === lastScrollState
+        ) {
+          return;
+        }
+        lastScrollState = controllerState;
+
+        // 🛡️ Handle reset
+        if (!isController && controllerLine === 0 && data.indicatorIndex === 0) {
+          if (Math.abs(lyricsContainer.scrollTop) > 5) {
+            console.log("[VIEWER] 🔄 Controller reset detected → performing viewer reset");
+
+            const start = lyricsContainer.scrollTop;
+            const duration = 600;
+            const startTime = performance.now();
+
+            function smoothResetStep(ts) {
+              const progress = Math.min((ts - startTime) / duration, 1);
+              lyricsContainer.scrollTop = start * (1 - progress);
+              if (progress < 1) requestAnimationFrame(smoothResetStep);
+              else {
+                // 🧭 Forcefully clamp to top
+                lyricsContainer.scrollTop = 0;
+                viewerPreciseScroll = 0;
+                viewerBaseScroll = 0;
+                currentLineIndex = 0;
+                currentIndicatorIndex = 0;
+
+                console.log(`[VIEWER RESET] 🧭 Hard clamp applied: scrollTop=${lyricsContainer.scrollTop}`);
+
+                // 🕒 Pause animation and wait for controller’s first sync frame
+                pauseViewerAnimation = true;
+                waitForFirstSync = true;
+
+                console.log("[VIEWER RESET] 💤 Waiting for controller sync to resume...");
+
+                // Reset timestamps right now so elapsed time doesn’t accumulate
+                viewerLastTimestamp = null;
+
+                // Resume animation after 400 ms but still locked
+                setTimeout(() => {
+                  pauseViewerAnimation = false;
+                  console.log("[VIEWER RESET] ⏳ Animation resumed (still waiting for controller sync)");
+                }, 400);
+
+                console.log("[VIEWER DEBUG] ✅ Reset complete (waiting for controller start)");
+              }
+            }
+            requestAnimationFrame(smoothResetStep);
+
+            currentLineIndex = 0;
+            currentIndicatorIndex = 0;
+            scrollState = STATE.INDICATOR_DROPPING;
+            stopScroll = false;
+            lastTimestamp = null;
+            cancelAnimationFrame(redBarAnimFrame);
+          }
+        }
+
+        // === Update lyrics and params ===
+        if (data.lyrics && data.lyrics.trim() !== "") lyricsDiv.textContent = data.lyrics;
+        bpmInput.value = data.bpm || 120;
+        beatsInput.value = data.beatsPerScroll || 8;
+        pxInput.value = data.pxPerScroll || 40;
+
+        // === Smooth correction instead of hard reset ===
+        if (controllerLine !== previousControllerLineIndex) {
+          console.log(`[SYNC] Controller line advanced → ${controllerLine}`);
+
+          const controllerTarget = controllerLine * FIXED_LINE_HEIGHT;
+          const diff = controllerTarget - lyricsContainer.scrollTop;
+
+          // ✅ If we were waiting for the controller to resume after reset, unlock motion now
+          if (waitForFirstSync && controllerLine > 0) {
+            waitForFirstSync = false;
+            viewerPreciseScroll = 0;
+            viewerBaseScroll = controllerLine * FIXED_LINE_HEIGHT;
+            viewerLastTimestamp = null;
+            console.log("[VIEWER SYNC] 🚀 First controller sync detected — viewer motion unlocked & aligned");
           }
 
-          bpmInput.value = data.bpm || 120;
-          beatsInput.value = data.beatsPerScroll || 8;
-          pxInput.value = data.pxPerScroll || 40;
+          // 🧭 Smooth correction only if drift > 1 line
+          if (Math.abs(diff) > FIXED_LINE_HEIGHT) {
+            console.log(`[SYNC CORRECTION] viewer diff=${diff.toFixed(1)}px → soft adjustment`);
+            viewerBaseScroll += diff * 0.1; // smooth blend
+          }
 
-          const rawLineIndex = data.lineIndex || 0;
-          lyricsContainer.scrollTop = rawLineIndex * FIXED_LINE_HEIGHT;
-          currentLineIndex = rawLineIndex;
+          previousControllerLineIndex = controllerLine;
+        }
 
-          currentIndicatorIndex = data.indicatorIndex || 0;
+        // === Stronger correction coupling (viewerBaseScroll + lineIndex) ===
+        if (!isController) {
+          const viewerLine = currentLineIndex || 0;
+          const diff = controllerLine - viewerLine;
+          console.log(`[SYNC] Controller line=${controllerLine}, Viewer line=${viewerLine}, Diff=${diff.toFixed(3)}`);
 
-          const stateStr = scrollState === STATE.INDICATOR_DROPPING ? 'INDICATOR_DROPPING' : 'SCROLLING';
-          console.log(`[SYNC] Controller lineIndex: ${rawLineIndex}, Viewer scrollTop: ${(rawLineIndex * FIXED_LINE_HEIGHT).toFixed(2)}px, indicatorIndex: ${currentIndicatorIndex}`);
-          console.log(`[SYNC] Current scrollState: ${stateStr}`);
+          const driftThreshold = 0.4;   // lines before correction starts
+          const gain = 0.35;            // coupling strength 0–1 (higher = faster lock)
+          const maxShift = FIXED_LINE_HEIGHT * 0.75; // cap scroll correction per sync
 
-          adjustIndicator();
-        })
-        .catch(e => console.warn("[syncFromServer] Fetch error:", e.message));
-    }
+          if (Math.abs(diff) > driftThreshold) {
+            // Convert diff in lines to pixel adjustment
+            const diffPx = diff * FIXED_LINE_HEIGHT;
+            let adjPx = diffPx * gain;
+            adjPx = Math.max(-maxShift, Math.min(maxShift, adjPx));
 
-    function animateRedBar(timestamp) {
-      const bpm = parseFloat(bpmInput.value || 120);
-      const beatsPerScroll = parseFloat(beatsInput.value || 8);
-      const pxPerScroll = parseFloat(pxInput.value || 40);
-      const msPerStep = ((60 / bpm) * 1000) * beatsPerScroll;
+            // Apply correction to base scroll so viewer can't run away
+            viewerBaseScroll += adjPx;
 
-      const centerThresholdLines = 10;
-      const centerThresholdPx = centerThresholdLines * FIXED_LINE_HEIGHT;
-      const maxScroll = lyricsContainer.scrollHeight - lyricsContainer.clientHeight;
+            // Nudge logical line index toward controller
+            currentLineIndex += diff * gain;
 
-      if (!lastTimestamp) lastTimestamp = timestamp;
-      const elapsed = timestamp - lastTimestamp;
+            console.log(
+              `[COUPLED CORRECT] diff=${diff.toFixed(2)} lines | adjPx=${adjPx.toFixed(1)} | ` +
+              `newBase=${viewerBaseScroll.toFixed(1)} | newLine=${currentLineIndex.toFixed(2)}`
+            );
+          } else {
+            // --- Lock viewer strictly to controller updates ---
+            if (controllerLine !== previousControllerLineIndex) {
+              const targetScroll = controllerLine * FIXED_LINE_HEIGHT;
+              const startScroll = lyricsContainer.scrollTop;
+              const duration = 300; // smooth transition (ms)
+              const startTime = performance.now();
 
-      if (elapsed < msPerStep) {
-        requestAnimationFrame(animateRedBar);
-        return;
+              function smoothAdvance(ts) {
+                const progress = Math.min((ts - startTime) / duration, 1);
+                lyricsContainer.scrollTop = startScroll + (targetScroll - startScroll) * progress;
+                currentLineIndex = controllerLine;
+                if (progress < 1) requestAnimationFrame(smoothAdvance);
+              }
+              requestAnimationFrame(smoothAdvance);
+            }
+          }
+          previousControllerLineIndex = controllerLine;
+        }
+
+
+        currentIndicatorIndex = data.indicatorIndex || 0;
+
+        console.log(
+          `[VIEWER APPLY] base=${viewerBaseScroll.toFixed(1)}, precise=${viewerPreciseScroll.toFixed(
+            1
+          )}, scrollTop=${lyricsContainer.scrollTop.toFixed(1)}`
+        );
+      } catch (e) {
+        console.warn("[syncFromServer] ⚠️ Fetch error:", e.message);
       }
-
-      const distance = pxPerScroll;
-      lastTimestamp = timestamp;
-
-      const indicatorTop = parseFloat(indicator.style.top) || 0;
-
-      if (indicatorTop < centerThresholdPx - 1) {
-        // Phase 1: red bar drops
-        const newTop = indicatorTop + distance;
-        indicator.style.top = `${newTop}px`;
-        currentIndicatorIndex = newTop / FIXED_LINE_HEIGHT;
-        console.log(`[DROP] Red bar: ${indicatorTop.toFixed(1)} → ${newTop.toFixed(1)} px`);
-      } else {
-        // Phase 2: scroll lyrics + indicator stays centered relative
-        const prevScroll = lyricsContainer.scrollTop;
-        const newScroll = Math.min(prevScroll + distance, maxScroll);
-        lyricsContainer.scrollTop = newScroll;
-        currentLineIndex = newScroll / FIXED_LINE_HEIGHT;
-
-        const newIndicatorTop = newScroll + centerThresholdPx;
-        indicator.style.top = `${newIndicatorTop}px`;
-        currentIndicatorIndex = newIndicatorTop / FIXED_LINE_HEIGHT;
-
-        console.log(`[SCROLL] Lyrics: ${prevScroll.toFixed(1)} → ${newScroll.toFixed(1)} px`);
-        console.log(`[SCROLL] Red bar top: ${newIndicatorTop.toFixed(1)} px`);
-      }
-
-      if (isController) syncToServer(false);
-      if (!stopScroll) redBarAnimFrame = requestAnimationFrame(animateRedBar);
     }
 
-    function startScroll() {
-      stopScroll = false;
-      scrollState = STATE.INDICATOR_DROPPING;
-      cancelAnimationFrame(redBarAnimFrame);
-      lastTimestamp = null;
-      redBarAnimFrame = requestAnimationFrame(animateRedBar);
+
+
+// === Viewer self-scrolling animation (based on BPM) ===
+let viewerLastTimestamp = null;
+let viewerPreciseScroll = 0;
+let viewerBaseScroll = 0; // 🧭 base anchor synced from controller
+
+function animateViewerScroll(timestamp) {
+  if (isController) return; // viewer-only
+
+  // 💤 Pause animation if reset just happened or waiting for controller
+  if (pauseViewerAnimation || waitForFirstSync) {
+    requestAnimationFrame(animateViewerScroll);
+    return;
+  }
+
+  if (!viewerLastTimestamp) {
+    viewerLastTimestamp = timestamp;
+    requestAnimationFrame(animateViewerScroll);
+    return;
+  }
+
+  const elapsed = timestamp - viewerLastTimestamp;
+  viewerLastTimestamp = timestamp;
+
+  // --- Timing parameters (mirror controller BPM) ---
+  const bpm = parseFloat(bpmInput.value || 120);
+  const beatsPerScroll = parseFloat(beatsInput.value || 8);
+  const pxPerScroll = parseFloat(pxInput.value || 40);
+
+  const msPerBeat = (60 / bpm) * 1000;
+  const scrollDuration = msPerBeat * beatsPerScroll;
+  const pxPerMs = pxPerScroll / scrollDuration;
+
+  // --- Continuous local motion ---
+  viewerPreciseScroll += pxPerMs * elapsed;
+  const targetScroll = viewerBaseScroll + viewerPreciseScroll;
+
+  // 🕊️ Smooth easing toward target
+  lyricsContainer.scrollTop += (targetScroll - lyricsContainer.scrollTop) * 0.1;
+
+  // --- Detect line transitions locally ---
+  if (lyricsContainer.scrollTop >= (currentLineIndex + 1) * FIXED_LINE_HEIGHT) {
+    currentLineIndex++;
+  }
+
+  // --- Soft drift correction ---
+  const expectedScroll = currentLineIndex * FIXED_LINE_HEIGHT;
+  const drift = lyricsContainer.scrollTop - expectedScroll;
+  if (Math.abs(drift) > FIXED_LINE_HEIGHT * 2) {
+    console.log(`[DRIFT CORRECT] Δ=${drift.toFixed(1)}px → realign viewerBaseScroll`);
+    viewerBaseScroll = expectedScroll;
+    viewerPreciseScroll = 0;
+  }
+
+  // 🆕 --- Auto tail scroll zone (keeps scrolling after last line) ---
+  const distanceToEnd =
+    lyricsContainer.scrollHeight -
+    lyricsContainer.clientHeight -
+    lyricsContainer.scrollTop;
+
+  if (distanceToEnd < lyricsContainer.clientHeight * 0.7) {
+    // Keep gentle upward motion after near end
+    const tailBoost = pxPerMs * elapsed * 0.6; // adjust 0.6 → 1.0 for faster finish
+    viewerPreciseScroll += tailBoost;
+    console.log(`[TAIL SCROLL] ✨ Boosting tail scroll by ${tailBoost.toFixed(2)}px (distanceToEnd=${distanceToEnd.toFixed(1)})`);
+  }
+
+  console.log(
+    `[VIEWER BPM] elapsed=${elapsed.toFixed(1)}ms | bpm=${bpm} | scrollTop=${lyricsContainer.scrollTop.toFixed(
+      1
+    )} | base=${viewerBaseScroll.toFixed(1)} | line=${currentLineIndex}`
+  );
+
+  requestAnimationFrame(animateViewerScroll);
+}
+
+// 🚀 Start the loop
+requestAnimationFrame(animateViewerScroll);
+
+    // ---------------- Red Bar Animation ----------------
+    // 🧮 Keep this variable at the top level (outside the function)
+    let preciseScroll = 0;
+
+// ---------------- Red Bar Animation ----------------
+function animateRedBar(timestamp) {
+
+  // --- Viewers do not animate autonomously ---
+  if (!isController) {
+    requestAnimationFrame(animateRedBar); // keep loop alive for potential UI refresh
+    return;
+  }
+
+  // --- First frame initialization ---
+  if (!lastTimestamp) {
+    console.log(
+      `%c[ANIM START]%c time=${timestamp.toFixed(0)} | preciseScroll=${preciseScroll.toFixed(
+        2
+      )} | stopScroll=${stopScroll} | scrollState=${scrollState}`,
+      "color:#32cd32;font-weight:bold;",
+      "color:inherit;"
+    );
+    lastTimestamp = timestamp;
+    requestAnimationFrame(animateRedBar);
+    return;
+  }
+
+  const elapsed = timestamp - lastTimestamp;
+  lastTimestamp = timestamp;
+
+  if (elapsed <= 0) {
+    console.log(`[ANIM DEBUG] ⏸ elapsed<=0 (elapsed=${elapsed})`);
+    requestAnimationFrame(animateRedBar);
+    return;
+  }
+
+  const bpm = parseFloat(bpmInput.value || 120);
+  const beatsPerScroll = parseFloat(beatsInput.value || 2);
+  let pxPerScroll = parseFloat(pxInput.value);
+  if (isNaN(pxPerScroll) || pxPerScroll <= 0) pxPerScroll = 320;
+
+  const msPerBeat = (60 / bpm) * 1000;
+  const scrollDuration = msPerBeat * beatsPerScroll;
+  const pxPerMs = pxPerScroll / scrollDuration;
+  const distance = pxPerMs * elapsed;
+
+  // 🧭 Allow viewer to scroll slightly past bottom for smoother finish
+  const extraScroll = lyricsContainer.clientHeight * 1.5;
+  const maxScroll = lyricsContainer.scrollHeight - lyricsContainer.clientHeight + extraScroll;
+  const targetScroll = Math.min(viewerBaseScroll + viewerPreciseScroll, maxScroll);
+  const beforeScroll = preciseScroll;
+
+  // 🎚 accumulate sub-pixel movement
+  preciseScroll += distance;
+  if (preciseScroll > maxScroll) preciseScroll = maxScroll;
+
+  lyricsContainer.scrollTop = preciseScroll;
+  currentLineIndex = preciseScroll / FIXED_LINE_HEIGHT;
+
+  // 🧩 --- Real-time drift correction ---
+  if (!isController && typeof controllerLineIndex !== "undefined") {
+    const driftLines = currentLineIndex - controllerLineIndex;
+
+    if (Math.abs(driftLines) > 0.25) {
+      const driftPx = driftLines * FIXED_LINE_HEIGHT;
+      const gain = 0.20; // 20% per frame correction
+      viewerBaseScroll -= driftPx * gain;
+
+      console.log(
+        `%c[DRIFT]%c Δ=${driftLines.toFixed(2)} lines (${driftPx.toFixed(
+          1
+        )}px) → base adjusted by ${(driftPx * gain).toFixed(1)}px`,
+        "color:#1e90ff;font-weight:bold;",
+        "color:inherit;"
+      );
     }
+  }
+  // 🧩 --- End of drift correction ---
+
+  // 🔍 Detailed debug per frame
+  console.log(
+    `%c[ANIM LOOP]%c Δt=${elapsed.toFixed(1)}ms | before=${beforeScroll.toFixed(
+      1
+    )} → after=${preciseScroll.toFixed(1)} | scrollTop=${lyricsContainer.scrollTop.toFixed(
+      1
+    )} | lineIndex=${currentLineIndex.toFixed(1)} | stopScroll=${stopScroll} | scrollState=${scrollState}`,
+    "color:#7fff00;font-weight:bold;",
+    "color:inherit;"
+  );
+
+  // 🛰️ Track when syncToServer is invoked
+  if (isController) {
+    console.log(
+      `%c[ANIM→SYNC]%c calling syncToServer(false) at preciseScroll=${preciseScroll.toFixed(
+        2
+      )}, lineIndex=${currentLineIndex.toFixed(2)}`,
+      "color:#ff69b4;font-weight:bold;",
+      "color:inherit;"
+    );
+    syncToServer(false);
+  }
+
+  if (preciseScroll >= maxScroll - 1) {
+    console.log(
+      "%c[END]%c Reached end of lyrics. preciseScroll=" + preciseScroll.toFixed(2),
+      "color:red;font-weight:bold;",
+      "color:inherit;"
+    );
+    stopScroll = true;
+  }
+
+  if (!stopScroll) {
+    redBarAnimFrame = requestAnimationFrame(animateRedBar);
+  } else {
+    console.log(
+      `%c[ANIM STOP]%c cancelAnimationFrame called. redBarAnimFrame=${redBarAnimFrame}`,
+      "color:#ff0000;font-weight:bold;",
+      "color:inherit;"
+    );
+    cancelAnimationFrame(redBarAnimFrame);
+  }
+}
+
+function startScroll() {
+  console.log(`[START] startScroll() triggered — isController=${isController}, preciseScroll=${preciseScroll.toFixed(2)}`);
+  console.log(`[DEBUG startScroll BEFORE] preciseScroll=${preciseScroll}, scrollTop=${lyricsContainer.scrollTop}`);
+
+  stopScroll = false;
+  lastTimestamp = null;
+  //if (!skipReset) {
+  //  preciseScroll = 0;
+  //  lyricsContainer.scrollTop = 0;
+ //}
+  redBarAnimFrame = requestAnimationFrame(animateRedBar);
+  console.log(`[DEBUG startScroll AFTER RESET] preciseScroll=${preciseScroll}, scrollTop=${lyricsContainer.scrollTop}`);
+
+}
+
 
     function pauseScroll() {
       stopScroll = true;
       cancelAnimationFrame(redBarAnimFrame);
     }
 
-    document.getElementById('resetStateBtn').addEventListener('click', () => {
-      fetch('/reset')
-        .then(res => res.text())
-        .then(msg => {
-          console.log("[RESET] " + msg);
+    // ---------------- Reset Logic ----------------
+document.getElementById('resetStateBtn').addEventListener('click', () => {
+  fetch('/reset')
+    .then(r => r.text())
+    .then(msg => {
+      console.log('[RESET]', msg);
+      if (isController) {
+        stopScroll = true;
+        cancelAnimationFrame(redBarAnimFrame);
+        lastTimestamp = null;
+        preciseScroll = 0;
+        currentIndicatorIndex = 0;
+        currentLineIndex = 0;
+        lyricsContainer.scrollTop = 0;   // reset to top (lyrics visually in middle via CSS)
+        //stopScroll = false;
+        //redBarAnimFrame = requestAnimationFrame(animateRedBar);
+        console.log('[RESET DEBUG] 🧭 Skipping red bar restart — will wait for Start button or scroll resume.');
+        setTimeout(() => {
+          syncToServer(true);
+          sendBpmSync(parseInt(bpmInput.value), currentLineIndex);
+        }, 300);
+        // ✅ Optional safe auto-restart after reset
+        setTimeout(() => {
+          console.log('[RESET DEBUG] ⏩ Auto-restarting scroll after reset');
+          startScroll();
+        }, 500);
+      }
+    })
+    .catch(err => console.warn('[RESET] Failed:', err));
+});
 
-          if (isController) {
-            currentIndicatorIndex = 0;
-            currentLineIndex = 0;
-            indicator.style.top = '0px';
-            lyricsContainer.scrollTop = 0;
-            scrollState = STATE.INDICATOR_DROPPING;
-            lastTimestamp = null;
-            stopScroll = false;
-            cancelAnimationFrame(redBarAnimFrame);
-            redBarAnimFrame = requestAnimationFrame(animateRedBar);
-            syncToServer(true); // resend full lyrics
-          }
-        })
-        .catch(err => console.warn("[RESET] Failed:", err));
-    });
-
+    // ---------------- File Upload ----------------
     fileInput.addEventListener('change', async (e) => {
       const file = e.target.files[0];
       if (!file) return;
 
-      console.log("[UPLOAD] Selected file:", file.name, "size:", file.size);
+      console.log('[UPLOAD] Selected file:', file.name, 'size:', file.size);
 
       try {
-        // ✅ Read raw bytes
         const buffer = await file.arrayBuffer();
-        // ✅ Decode explicitly as UTF-8 to preserve accents
-        const decoder = new TextDecoder("utf-8", { fatal: false });
+        const decoder = new TextDecoder('utf-8', { fatal: false });
         const text = decoder.decode(buffer);
 
         lyricsDiv.textContent = text;
         lyricsContainer.scrollTop = 0;
         currentFileName = file.name;
+
         lyricsJson[file.name] = {
           bpm: parseInt(bpmInput.value),
           beatsPerScroll: parseInt(beatsInput.value),
@@ -267,18 +672,25 @@
         localStorage.setItem('lyricsSettings', JSON.stringify(lyricsJson));
         updateSavedFilesDropdown();
 
-        console.log("[UPLOAD] ✅ UTF-8 decoded sample:", text.slice(0, 120));
+        console.log('[UPLOAD] ✅ UTF-8 decoded sample:', text.slice(0, 120));
 
-        if (isController) syncToServer(true); // full push
+        // 🩵 NEW: immediately sync lyrics + parameters to server
+        if (isController) {
+          console.log('[UPLOAD] 🛰 Sending lyrics + timing to server after upload');
+          console.log(`[UPLOAD DEBUG] lyrics length=${lyricsDiv.textContent.length}`);
+          await syncToServer(true);
+          await sendBpmSync(parseInt(bpmInput.value), currentLineIndex);
+          console.log('[UPLOAD DEBUG] ✅ Lyrics + BPM successfully sent to server');
+        }
       } catch (err) {
-        console.error("[UPLOAD] ❌ Failed to read file:", err);
+        console.error('[UPLOAD] ❌ Failed to read file:', err);
       }
     });
 
     function updateSavedFilesDropdown() {
       savedFiles.innerHTML = '';
       for (let name in lyricsJson) {
-        let option = document.createElement('option');
+        const option = document.createElement('option');
         option.value = name;
         option.textContent = `${name} (BPM: ${lyricsJson[name].bpm})`;
         savedFiles.appendChild(option);
@@ -288,6 +700,7 @@
     savedFiles.addEventListener('change', () => {
       const name = savedFiles.value;
       if (!lyricsJson[name]) return;
+
       bpmInput.value = lyricsJson[name].bpm || 120;
       beatsInput.value = lyricsJson[name].beatsPerScroll || 8;
       pxInput.value = lyricsJson[name].pxPerScroll || 40;
@@ -308,27 +721,39 @@
       }
     };
 
+    function updateControllerStatus() {
+      const controllerStatus = document.getElementById('controllerStatus');
+
+      controllerStatus.textContent = isController ? "Controller" : "Viewer";
+      controllerStatus.style.color = isController ? "#0f0" : "#aaa";
+    }
+
+    // ---------------- Controller Button ----------------
     controllerBtn.addEventListener('click', () => {
-      const input = prompt("Enter controller password:");
+      const input = prompt('Enter controller password:');
       if (input === controllerPassword) {
         isController = true;
+        localStorage.setItem('isController', 'true'); // ✅ persist controller state
+
         controllerOnlyElements.forEach(el => el.style.display = 'inline');
         controllerBtn.style.display = 'none';
-
+        updateControllerStatus();
         currentIndicatorIndex = 0;
-        indicator.style.top = '0px';
+        //indicator.style.top = '0px';
         scrollState = STATE.INDICATOR_DROPPING;
 
-        syncToServer(true); // send full lyrics once
+        syncToServer(true);
+        sendBpmSync(parseInt(bpmInput.value), currentLineIndex);
         startScroll();
       } else {
-        alert("Incorrect password");
+        alert('Incorrect password');
       }
     });
 
     startBtn.onclick = () => {
       if (isController) {
-        syncToServer(true); // make sure full state is out
+        syncToServer(true);
+        sendBpmSync(parseInt(bpmInput.value), currentLineIndex);
       } else {
         scrollState = STATE.SCROLLING;
       }
@@ -337,43 +762,149 @@
 
     function adjustIndicator() {
       const targetTop = currentIndicatorIndex * FIXED_LINE_HEIGHT;
-      indicator.style.top = `${targetTop}px`;
+      //indicator.style.top = `${targetTop}px`;
     }
 
-    // Initial forced full sync for viewers
-    function initialSyncWithRetry(retries = 10, delay = 1000) {
-      if (isController) return;
+    window.addEventListener('beforeunload', () => {
+      if (isController) {
+        localStorage.setItem('controllerLineIndex', currentLineIndex);
+        localStorage.setItem('controllerPreciseScroll', preciseScroll);
+        console.log('[SESSION] Saved scroll before refresh:', currentLineIndex);
+      }
+    });
+
+     // ---------------- Initial Viewer Sync ----------------
+    function initialSyncWithRetry(retries = 10, delay = 1000, onReady) {
+      console.trace("[TRACE] initialSyncWithRetry() called");
       fetch('/sync?init=1')
         .then(res => res.json())
         .then(data => {
           if (!data.lyrics || data.lyrics.trim().length < 10) {
-            if (retries > 0) setTimeout(() => initialSyncWithRetry(retries - 1, delay), delay);
+            if (retries > 0)
+              setTimeout(() => initialSyncWithRetry(retries - 1, delay, onReady), delay);
             return;
           }
+
           bpmInput.value = data.bpm;
           beatsInput.value = data.beatsPerScroll;
           pxInput.value = data.pxPerScroll;
           lyricsDiv.textContent = data.lyrics;
           currentLineIndex = data.lineIndex || 0;
           currentIndicatorIndex = data.indicatorIndex || 0;
-
           lyricsContainer.scrollTop = currentLineIndex * FIXED_LINE_HEIGHT;
-          indicator.style.top = `0px`;
           scrollState = STATE.INDICATOR_DROPPING;
+
+          console.log('[SYNC INIT] Lyrics reloaded via /sync');
+
+          // ✅ Run callback AFTER lyrics load
+          if (typeof onReady === 'function') onReady();
         })
         .catch(err => {
-          if (retries > 0) setTimeout(() => initialSyncWithRetry(retries - 1, delay), delay);
+          if (retries > 0)
+            setTimeout(() => initialSyncWithRetry(retries - 1, delay, onReady), delay);
         });
     }
 
+    // ---------------- Controller Sync Restore ----------------
+    // Similar to initialSyncWithRetry but DOES NOT reset scrollTop or lineIndex
+    function controllerSyncRestore(retries = 10, delay = 1000, onReady) {
+      fetch('/sync?init=1')
+        .then(res => res.json())
+        .then(data => {
+          if (!data.lyrics || data.lyrics.trim().length < 10) {
+            if (retries > 0)
+              setTimeout(() => controllerSyncRestore(retries - 1, delay, onReady), delay);
+            return;
+          }
+
+          // ✅ Load text and timing, but DO NOT touch scrollTop or lineIndex
+          bpmInput.value = data.bpm;
+          beatsInput.value = data.beatsPerScroll;
+          pxInput.value = data.pxPerScroll;
+          lyricsDiv.textContent = data.lyrics;
+
+          console.log('[CONTROLLER SYNC RESTORE] Lyrics reloaded without resetting scroll position');
+
+          // ✅ continue as usual
+          if (typeof onReady === 'function') onReady();
+          console.log(`[DEBUG controllerSyncRestore] AFTER load: scrollTop=${lyricsContainer.scrollTop}, preciseScroll=${preciseScroll}`);
+        })
+        .catch(err => {
+          if (retries > 0)
+            setTimeout(() => controllerSyncRestore(retries - 1, delay, onReady), delay);
+        });
+    }
+
+    // 🧹 Clear controller session state on app start (safe standalone handler)
+    window.addEventListener("load", () => {
+      console.log("[INIT] 🧹 Clearing controller session data on startup");
+      localStorage.removeItem("isController");
+      localStorage.removeItem("controllerLineIndex");
+      localStorage.removeItem("controllerPreciseScroll");
+    });
+
+
+
     window.onload = () => {
-      initialSyncWithRetry();
+      console.log(`[LOAD] window.onload fired, isController=${isController}`);
+      console.log(`[SYNC ROLE CHECK] localStorage.isController=${localStorage.getItem('isController')}`);
+
+      console.log('[LOAD] window.onload fired');
+
+      const wasController = localStorage.getItem('isController') === 'true';
+      console.log(`[LOAD] localStorage says controller=${wasController}`);
+
+      if (wasController) {
+        isController = true;
+        controllerOnlyElements.forEach(el => el.style.display = 'inline');
+        controllerBtn.style.display = 'none';
+        stopScroll = false;
+        updateControllerStatus();
+        console.log('[SESSION] Restored controller mode after refresh');
+
+        // 🧭 Restore last scroll position
+        const savedLine = parseFloat(localStorage.getItem('controllerLineIndex'));
+        const savedScroll = parseFloat(localStorage.getItem('controllerPreciseScroll'));
+        console.log(`[RESTORE] Attempting to restore saved scroll → line=${savedLine}, scroll=${savedScroll}`);
+
+        if (!isNaN(savedScroll)) {
+          preciseScroll = savedScroll;
+          currentLineIndex = savedLine || 0;
+          lyricsContainer.scrollTop = preciseScroll;
+          console.log(`[RESTORE] ✅ Restored controller scroll → line=${currentLineIndex}, scrollTop=${preciseScroll.toFixed(1)}`);
+          console.log(`[RESTORE] ✅ Restored controller scroll → line=${currentLineIndex}, scrollTop=${preciseScroll.toFixed(1)}`);
+        } else {
+          console.log('[RESTORE] ⚠️ No valid saved scroll found; starting fresh');
+        }
+      }
+
+      if (isController) {
+        console.log('[SYNC] Using controllerSyncRestore() (no scroll reset)');
+        controllerSyncRestore(10, 1000, () => {
+          console.log('[SYNC] Controller restore complete, resuming scroll');
+          console.log(`[DEBUG onload CALLBACK] BEFORE startScroll scrollTop=${lyricsContainer.scrollTop}, preciseScroll=${preciseScroll}`);
+          startScroll();
+          syncToServer(true);
+        });
+      } else {
+        console.log('[SYNC] Using initialSyncWithRetry() (viewer mode)');
+        console.log(`[SYNC ROLE CHECK] Viewer path triggered — isController=${isController}`);
+        initialSyncWithRetry(10, 1000, () => {
+          console.log('[SYNC] Viewer sync complete');
+        });
+      }
+
+      console.log('[LOAD] window.onload execution complete');
     };
 
+
+
     pauseBtn.onclick = pauseScroll;
+
     setInterval(syncFromServer, 200);
     updateSavedFilesDropdown();
 </script>
+
 
 </body>
 </html>

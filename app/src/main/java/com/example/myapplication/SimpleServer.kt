@@ -11,6 +11,10 @@ import java.util.regex.Pattern
 import java.text.Normalizer
 
 
+// 🕒 Timestamped BPM sync storage
+private var bpmSyncState: String = """{"bpm":120,"serverTime":0,"startLineIndex":0}"""
+
+
 class SimpleServer(
     private val context: Context,
     port: Int = 53398
@@ -191,40 +195,92 @@ class SimpleServer(
                 }
             }
 
+            "/ping" -> {
+                return newFixedLengthResponse("pong")
+            }
+
+            "/sync_bpm" -> {
+                val file = File(context.filesDir, "bpm_sync.json")
+                if (!file.exists()) {
+                    file.writeText(
+                        """{"bpm":120,"serverTime":0,"startLineIndex":0,"scrollState":0,"indicatorTop":0}"""
+                    )
+                }
+
+                return when (session.method) {
+                    Method.GET -> {
+                        Log.d("SYNC_BPM", "🟢 [GET] bpm_sync.json requested by ${session.remoteIpAddress}")
+                        val content = file.readText()
+                        Log.d("SYNC_BPM", "📤 [GET] Returning content: $content")
+                        newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", content)
+                    }
+
+                    Method.POST -> {
+                        val body = HashMap<String, String>()
+                        session.parseBody(body)
+                        val payload = body["postData"] ?: "{}"
+                        file.writeText(payload)
+
+                        Log.d("SYNC_BPM", "📥 [POST] Received BPM sync payload: $payload")
+                        newFixedLengthResponse("BPM sync saved")
+                    }
+
+                    else -> newFixedLengthResponse(Response.Status.METHOD_NOT_ALLOWED, "text/plain", "Method not allowed")
+                }
+            }
+
             "/sync" -> {
                 return when (session.method) {
                     Method.GET -> {
-                        // force include lyrics for init=1
                         val params = session.parameters
                         val forceInit = params["init"]?.firstOrNull() == "1"
-
                         val includeLyrics = forceInit || sharedState.lyricsDirty
                         val data = sharedState.toJson(includeLyrics)
 
                         Log.d("SYNC", "🟢 [GET] Served to client ${session.remoteIpAddress}")
                         Log.d("SYNC", "🧾 includeLyrics=$includeLyrics, lineIndex=${sharedState.lineIndex}, indicatorIndex=${sharedState.indicatorIndex}")
-                        Log.d("SYNC", "🪶 RAW JSON START >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>")
-                        Log.d("SYNC", data)
-                        Log.d("SYNC", "🪶 RAW JSON END   <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<")
 
-                        // once served, mark lyrics as clean
+                        // Reset lyricsDirty flag
                         if (includeLyrics) {
                             sharedState.lyricsDirty = false
                             syncFile.writeText(sharedState.toJson(includeLyrics = true), Charsets.UTF_8)
                             Log.d("SYNC", "💾 Marked lyrics clean and persisted to sync_state.json")
                         }
 
-                        newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", data)
+                        // 🆕 Merge bpm_sync.json into response
+                        val bpmFile = File(context.filesDir, "bpm_sync.json")
+                        val mergedJson = JSONObject(data)
+
+                        if (bpmFile.exists()) {
+                            val bpmText = bpmFile.readText()
+                            Log.d("SYNC", "📖 [GET] Reading bpm_sync.json: $bpmText")
+                            val bpmJson = JSONObject(bpmText)
+
+                            mergedJson.put("bpm", bpmJson.optDouble("bpm", 120.0))
+                            mergedJson.put("serverTime", bpmJson.optLong("serverTime", 0L))
+                            mergedJson.put("startLineIndex", bpmJson.optInt("startLineIndex", 0))
+                            mergedJson.put("scrollState", bpmJson.optInt("scrollState", 0))
+                            mergedJson.put("indicatorTop", bpmJson.optDouble("indicatorTop", 0.0))
+
+                            Log.d(
+                                "SYNC",
+                                "✅ [GET] Merged bpm_sync → scrollState=${bpmJson.optInt("scrollState", 0)}, indicatorTop=${bpmJson.optDouble("indicatorTop", 0.0)}"
+                            )
+                        } else {
+                            Log.w("SYNC", "⚠️ bpm_sync.json missing — using defaults")
+                        }
+
+                        val finalJson = mergedJson.toString()
+                        Log.d("SYNC", "🪶 Final merged JSON → $finalJson")
+
+                        newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", finalJson)
                     }
 
                     Method.POST -> {
-                        // Read raw POST bytes safely
                         val contentLength = session.headers["content-length"]?.toIntOrNull() ?: 0
                         val rawBytes = ByteArray(contentLength)
                         session.inputStream.read(rawBytes)
-
-                        // Decode raw bytes explicitly as UTF-8
-                        var body = String(rawBytes, Charsets.UTF_8)
+                        val body = String(rawBytes, Charsets.UTF_8)
 
                         Log.d("SYNC", "🟡 [POST] Received raw ${rawBytes.size} bytes from controller ${session.remoteIpAddress}")
                         Log.d("SYNC", "🪶 BODY PREVIEW START >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>")
@@ -236,6 +292,29 @@ class SimpleServer(
                             sharedState.lyrics = normalizeText(sharedState.lyrics)
                             syncFile.writeText(sharedState.toJson(includeLyrics = true), Charsets.UTF_8)
                             Log.d("SYNC", "✅ Controller updated and saved UTF-8 lyrics cleanly.")
+
+                            // 🆕 Persist scrollState + indicatorTop to bpm_sync.json
+                            try {
+                                val json = JSONObject(body)
+                                val st = json.optInt("scrollState", -1)
+                                val top = json.optDouble("indicatorTop", -1.0)
+                                Log.d("SYNC", "📦 [DEBUG] Received scrollState=$st, indicatorTop=$top from controller")
+
+                                val bpmObj = JSONObject().apply {
+                                    put("bpm", json.optDouble("bpm", 120.0))
+                                    put("serverTime", System.currentTimeMillis())
+                                    put("startLineIndex", json.optInt("lineIndex", 0))
+                                    put("scrollState", st)
+                                    put("indicatorTop", top)
+                                }
+
+                                val bpmFile = File(context.filesDir, "bpm_sync.json")
+                                bpmFile.writeText(bpmObj.toString())
+
+                                Log.d("SYNC", "💾 Updated bpm_sync.json → ${bpmObj.toString()}")
+                            } catch (e: Exception) {
+                                Log.e("SYNC", "❌ Failed to update bpm_sync.json", e)
+                            }
                         } else {
                             Log.w("SYNC", "⚠️ Invalid JSON body: $body")
                         }
