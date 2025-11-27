@@ -25,7 +25,7 @@ class SimpleServer(
         var bpm: Int = 120,
         var beatsPerScroll: Int = 8,
         var pxPerScroll: Int = 40,
-        var lineIndex: Int = 0,
+        var lineIndex: Double = 0.0,
         var indicatorIndex: Int = 0,
         var lyricsDirty: Boolean = true // include lyrics on next GET
     ) {
@@ -44,7 +44,7 @@ class SimpleServer(
             bpm = obj.optDouble("bpm", bpm.toDouble()).toInt()
             beatsPerScroll = obj.optDouble("beatsPerScroll", beatsPerScroll.toDouble()).toInt()
             pxPerScroll = obj.optDouble("pxPerScroll", pxPerScroll.toDouble()).toInt()
-            lineIndex = obj.optDouble("lineIndex", lineIndex.toDouble()).toInt()
+            lineIndex = obj.optDouble("lineIndex", lineIndex.toDouble())
             indicatorIndex = obj.optDouble("indicatorIndex", indicatorIndex.toDouble()).toInt()
         }
 
@@ -78,7 +78,7 @@ class SimpleServer(
 
     init {
         if (!syncFile.exists()) {
-            sharedState.lineIndex = 0
+            sharedState.lineIndex = 0.0
             sharedState.indicatorIndex = 0
             sharedState.lyricsDirty = true
             syncFile.writeText(sharedState.toJson(includeLyrics = true), Charsets.UTF_8)
@@ -92,7 +92,7 @@ class SimpleServer(
                 sharedState.bpm = data.optInt("bpm", 120)
                 sharedState.beatsPerScroll = data.optInt("beatsPerScroll", 8)
                 sharedState.pxPerScroll = data.optInt("pxPerScroll", 40)
-                sharedState.lineIndex = data.optInt("lineIndex", 0)
+                sharedState.lineIndex = data.optDouble("lineIndex", 0.0)
                 sharedState.indicatorIndex = data.optInt("indicatorIndex", 0)
                 sharedState.lyricsDirty = true
             }
@@ -100,7 +100,7 @@ class SimpleServer(
     }
 
     fun resetSharedState(): String {
-        sharedState.lineIndex = 0
+        sharedState.lineIndex = 0.0
         sharedState.indicatorIndex = 0
         sharedState.lyricsDirty = true
         syncFile.writeText(sharedState.toJson(includeLyrics = true), Charsets.UTF_8) // 👈 enforce UTF-8
@@ -258,9 +258,12 @@ class SimpleServer(
 
                             mergedJson.put("bpm", bpmJson.optDouble("bpm", 120.0))
                             mergedJson.put("serverTime", bpmJson.optLong("serverTime", 0L))
-                            mergedJson.put("startLineIndex", bpmJson.optInt("startLineIndex", 0))
+                            mergedJson.put("startLineIndex", bpmJson.optDouble("startLineIndex", 0.0))  // ✅ keep decimals
                             mergedJson.put("scrollState", bpmJson.optInt("scrollState", 0))
                             mergedJson.put("indicatorTop", bpmJson.optDouble("indicatorTop", 0.0))
+
+                            // ✅ ensure fractional precision for the main line index
+                            mergedJson.put("lineIndex", sharedState.lineIndex)
 
                             Log.d(
                                 "SYNC",
@@ -272,6 +275,7 @@ class SimpleServer(
 
                         val finalJson = mergedJson.toString()
                         Log.d("SYNC", "🪶 Final merged JSON → $finalJson")
+                        Log.d("SYNC", "📤 [GET] lineIndex=${sharedState.lineIndex} served to viewer ${session.remoteIpAddress}")
 
                         newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", finalJson)
                     }
@@ -290,6 +294,13 @@ class SimpleServer(
                         if (body.trim().startsWith("{")) {
                             sharedState.updateFromJson(body)
                             sharedState.lyrics = normalizeText(sharedState.lyrics)
+
+                            // ✅ Force next GET to include full new lyrics
+                            sharedState.lyricsDirty = true
+                            Log.d("SYNC", "🧹 [POST] lyricsDirty set → true (new lyrics will be sent to all viewers)")
+                            Log.d("SYNC", "📥 [POST] lineIndex=${sharedState.lineIndex} updated by controller ${session.remoteIpAddress}")
+
+
                             syncFile.writeText(sharedState.toJson(includeLyrics = true), Charsets.UTF_8)
                             Log.d("SYNC", "✅ Controller updated and saved UTF-8 lyrics cleanly.")
 
@@ -303,7 +314,7 @@ class SimpleServer(
                                 val bpmObj = JSONObject().apply {
                                     put("bpm", json.optDouble("bpm", 120.0))
                                     put("serverTime", System.currentTimeMillis())
-                                    put("startLineIndex", json.optInt("lineIndex", 0))
+                                    put("startLineIndex", json.optDouble("lineIndex", 0.0))  // ✅ keep fractional value
                                     put("scrollState", st)
                                     put("indicatorTop", top)
                                 }
